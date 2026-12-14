@@ -12,6 +12,11 @@ jobs:
   build:
     name: Build x86_64 firmware
     runs-on: ubuntu-22.04
+    env:
+      REQUIRED_PACKAGES: >-
+        sshfs glib2 libffi kmod-fuse fuse3-utils mount-utils dropbear
+        luci-app-turboacc luci-i18n-turboacc-zh-cn kmod-ipt-offload kmod-nft-tproxy
+        aria2 etherwake rtp2httpd ppp-mod-pppoe dockerd kmod-fs-nfs-v4 nfs-utils
 
     steps:
       - name: Checkout this repository
@@ -76,6 +81,12 @@ jobs:
         run: |
           cp configs/j4125.config .config
           make defconfig
+          for pkg in $REQUIRED_PACKAGES; do
+            grep -Fxq "CONFIG_PACKAGE_${pkg}=y" .config || {
+              echo "::error::Missing package after defconfig: $pkg"
+              exit 1
+            }
+          done
           grep -qx 'CONFIG_PACKAGE_rtp2httpd=y' .config
           grep -qx 'CONFIG_PACKAGE_luci-app-rtp2httpd=y' .config
           grep -qx 'CONFIG_PACKAGE_luci-i18n-rtp2httpd-zh-cn=y' .config
@@ -150,8 +161,23 @@ jobs:
         run: |
           make -j$(nproc) || make -j1 V=s
 
+      - name: Verify J4125 image and installed packages
+        working-directory: bin/targets/x86/64
+        run: |
+          image=openwrt-x86-64-generic-squashfs-combined-efi.img.gz
+          manifest=openwrt-x86-64-generic.manifest
+          test -s "$image"
+          test -s "$manifest"
+          sha256sum -c sha256sums
+          sha256sum "$image"
+          for pkg in $REQUIRED_PACKAGES; do
+            awk -v pkg="$pkg" '$1 == pkg { print; found=1 } END { exit !found }' "$manifest" || {
+              echo "::error::Missing package in final manifest: $pkg"
+              exit 1
+            }
+          done
+
       - name: Collect firmware
-        if: always()
         run: |
           mkdir -p artifact
           if compgen -G "bin/targets/x86/64/*" > /dev/null; then
