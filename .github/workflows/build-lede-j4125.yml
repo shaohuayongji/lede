@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       REQUIRED_PACKAGES: >-
+        uhttpd uhttpd-mod-ubus
         sshfs glib2 libffi kmod-fuse fuse3-utils mount-utils dropbear
         luci-app-turboacc luci-i18n-turboacc-zh-cn kmod-ipt-offload kmod-nft-tproxy
         aria2 etherwake rtp2httpd ppp-mod-pppoe dockerd kmod-fs-nfs-v4 nfs-utils
