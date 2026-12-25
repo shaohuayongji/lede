@@ -14,6 +14,15 @@ msgstr ""
 msgid "Nodes"
 msgstr ""
 
+msgid "Stock FTTR Slaves"
+msgstr ""
+
+msgid "event 44 is not in the list zmesh.roompon.master_cap, so the slave would drop its answer. Set the list to the default events (0-23, 30-36, 46, one entry each) plus 44, then let the slave register again (reboot it)"
+msgstr ""
+
+msgid "timeout: a G1615 answers only the fields 6 7 9 18 19 20 23 24 33, and only if it registered again after 44 was added to master_cap"
+msgstr ""
+
 msgid "Advanced Settings"
 msgstr ""
 
@@ -1397,7 +1406,7 @@ msgstr ""
 msgid "Wired Backhaul Only"
 msgstr ""
 
-msgid "Wireless Backhaul Only (802.11s / WDS)"
+msgid "Wireless Backhaul Only (802.11s)"
 msgstr ""
 
 msgid "5G Channel"
@@ -1659,6 +1668,12 @@ msgid "Backhaul Link Policy"
 msgstr ""
 
 msgid "Wireless Backhaul Channel"
+msgstr ""
+
+msgid "The package zmesh-backhaul is not installed: there is no wireless backhaul, only the wired one is used."
+msgstr ""
+
+msgid "Wireless backhaul moves the 5G radio of the controller to this channel, and that of a node while it needs it. A move never starts a radar check, so 160 MHz may become 80 MHz; to keep 160 MHz, set the 5G radio itself to this channel. A node must have been connected by cable or fibre once to get the key."
 msgstr ""
 
 msgid "802.11s Backhaul Mesh ID"

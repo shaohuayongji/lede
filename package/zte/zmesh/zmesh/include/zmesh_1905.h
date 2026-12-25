@@ -50,11 +50,16 @@ extern "C" {
 #define ZMESH_TLV_AL_MAC                0x01U
 #define ZMESH_TLV_MAC_ADDR              0x02U
 #define ZMESH_TLV_DEVICE_INFO           0x03U
+#define ZMESH_TLV_1905_NEIGHBOR         0x07U
+#define ZMESH_TLV_LINK_METRIC_QUERY     0x08U
+#define ZMESH_TLV_TX_LINK_METRIC        0x09U
+#define ZMESH_TLV_RX_LINK_METRIC        0x0AU
+#define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
+#define ZMESH_TLV_LINK_METRIC_RESULT    0x0CU
 #define ZMESH_TLV_SEARCHED_ROLE         0x0DU
 #define ZMESH_TLV_AUTOCFG_FREQ_BAND     0x0EU
 #define ZMESH_TLV_SUPPORTED_ROLE        0x0FU
 #define ZMESH_TLV_SUPPORTED_FREQ_BAND   0x10U
-#define ZMESH_TLV_VENDOR_SPECIFIC       0x0BU
 #define ZMESH_TLV_WSC                   0x11U
 #define ZMESH_TLV_SUPPORTED_SERVICE     0x80U
 #define ZMESH_TLV_SEARCHED_SERVICE      0x81U
@@ -70,8 +75,10 @@ extern "C" {
 #define ZMESH_TLV_ASSOC_STA_LINK_METRIC 0x96U
 #define ZMESH_TLV_STEERING_REQ          0x9BU
 #define ZMESH_TLV_STEERING_BTM_RPT      0x9EU
-#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xA2U
+#define ZMESH_TLV_AP_CAP                0xA1U
+#define ZMESH_TLV_ASSOC_STA_TRAFFIC_STATS 0xA2U
 #define ZMESH_TLV_MULTIAP_PROFILE       0xB3U
+#define ZMESH_TLV_EXT_ASSOC_STA_METRIC  0xC8U
 
 /* Sentinel for invalid / unavailable RSSI or RCPI (FG-ZRM-13, M3-R1) */
 #define ZMESH_RSSI_INVALID              ((int8_t)-127)
@@ -120,6 +127,10 @@ typedef enum {
 #define ZMESH_EXT_CAP_MULTI_SSID_VLAN   (1U << 5)
 #define ZMESH_EXT_CAP_UDP_FALLBACK      (1U << 6)
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
+/* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
+#define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
+/* Agent can use an 802.11s backhaul (zmesh_wsc_backhaul in the M2) */
+#define ZMESH_EXT_CAP_BACKHAUL          (1U << 9)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -200,6 +211,30 @@ struct zmesh_btm_report_ev {
 };
 
 /*
+ * Wireless backhaul settings of the controller, a vendor extension (OUI
+ * 02:5A:4D) in the Encrypted Settings of an M2: mode, channel, ID length, ID,
+ * key.
+ */
+#define ZMESH_BH_MODE_WIRED    0U
+#define ZMESH_BH_MODE_AUTO     1U	/* wireless while there is no wired path */
+#define ZMESH_BH_MODE_WIRELESS 2U
+
+struct zmesh_wsc_backhaul {
+	bool    present;
+	uint8_t mode;
+	uint8_t channel;
+	char    mesh_id[33];
+	char    key[64];
+};
+
+/* No radar channels: a backhaul must not wait for a CAC or leave on a radar */
+static inline bool zmesh_bh_channel_ok(uint8_t ch)
+{
+	return (ch >= 36U && ch <= 48U && ch % 4U == 0U) ||
+	       (ch >= 149U && ch <= 165U && ch % 4U == 1U);
+}
+
+/*
  * Caller-owned WSC M1-M2 session state (keeps function stack frames < 700 B
  * to satisfy -Wframe-larger-than=1536 on embedded musl targets).
  */
@@ -222,6 +257,7 @@ struct zmesh_wsc_session {
 	char    peer_vendor[32];
 	char    peer_model[48];
 	char    peer_serial[32];
+	struct zmesh_wsc_backhaul bh; /* M2: to send once, or received */
 	bool    active;
 };
 
@@ -299,6 +335,17 @@ zmesh_err_t zmesh_wsc_build_m2_tlvs(struct zmesh_wsc_session *sess,
 				    const struct zmesh_intent_ir *intents, size_t n,
 				    uint8_t rf_bands, const char *manufacturer,
 				    uint8_t *buf, size_t cap, size_t *out_len);
+/*
+ * M2 with one WSC TLV per entry: TLV i carries intents[i] and RF Bands
+ * rf_bands[i] (n <= 2, so the CMDU still fits one 1905 frame).
+ */
+zmesh_err_t zmesh_wsc_build_m2_multi_cmdu(struct zmesh_wsc_session *sess,
+					  const uint8_t ruid[6],
+					  const struct zmesh_intent_ir *intents,
+					  const uint8_t *rf_bands, size_t n,
+					  uint16_t mid,
+					  const struct zmesh_ext_caps_msg *opt_ext,
+					  uint8_t *buf, size_t cap, size_t *out_len);
 zmesh_err_t zmesh_wsc_parse_m2_tlv(struct zmesh_wsc_session *sess,
 				   const uint8_t *wsc_val, size_t wsc_len,
 				   struct zmesh_intent_ir *intent_out);
@@ -368,7 +415,7 @@ zmesh_err_t zmesh_1905_build_ctrl_topo_resp_tlvs(uint8_t *tlv_buf, size_t tlv_ca
 						 size_t local_client_count,
 						 const struct zmesh_ext_caps_msg *opt_ext);
 
-/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xA2 Telemetry */
+/* M3: 7-Platform RSSI/RCPI Sanitization & Multi-AP 0x8003/0x800B/0x800D/0xC8 Telemetry */
 int8_t      zmesh_rcpi_to_dbm(uint8_t rcpi);
 int8_t      zmesh_sanitize_rssi_dbm(int raw_dbm, int offset_db);
 bool        zmesh_1905_parse_sta_link_metrics(const uint8_t *val, size_t len,

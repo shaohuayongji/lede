@@ -6,6 +6,7 @@ import { cursor } from 'uci';
 import { connect } from 'ubus';
 
 const CTL_BIN = '/usr/bin/zmesh-ctl';
+const BACKHAUL_BIN = '/usr/libexec/zmesh-backhaul';
 const SOCK_PATH = '/var/run/zmesh/zmeshd.sock';
 const DIAG_STATE_FILE = '/tmp/zmesh_diag_state.json';
 const UPGRADE_STATE_FILE = '/tmp/zmesh_upgrade_state.json';
@@ -367,10 +368,69 @@ function call_ctl(args) {
 		return { ok: false, daemon_online: true, error: 'zmeshd 返回了无效 JSON' };
 	}
 
+	/* zmeshd --mgmt-only (Mesh off, RoomPON on): Mesh is not running */
+	if (parsed && parsed.error && parsed.error.code == -32002)
+		return { ok: false, daemon_online: false, mgmt_only: true, error: 'Mesh 未运行（zmeshd 只在管理原厂从光猫）' };
 	if (parsed && parsed.error)
 		return { ok: false, daemon_online: true, error: parsed.error.message || 'zmeshd RPC 错误' };
 
 	return { ok: true, daemon_online: true, result: parsed ? parsed.result : {} };
+}
+
+/*
+ * RoomPON (stock ZTE FTTR slaves) in the zte_oem module: zmesh.mod.call
+ * through zmesh-ctl. Ops that wait for the slave answer with a ticket at
+ * once; the page fetches the answer with roompon_result (no rpcd wait).
+ * Answers are as the slave sent them.
+ */
+const RP_DIR = '/var/run/zmesh/rp/';
+/* installed with zmeshd when RoomPON is built into the zte_oem module */
+const RP_MARK = '/usr/share/zmesh/roompon';
+const RP_READ_OPS = { status: true, list: true, info: true };
+const RP_CALL_OPS = {
+	sfu_info: true, pon_info: true, clients: true, ext_clients: true, lan_info: true,
+	wifi: true, radio: true, neighbor: true, perf: true, mf: true, set_wifi: true,
+	set_radio: true, reboot: true, upgrade: true, wanled: true, resync: true,
+	forget: true
+};
+/* reset (factory reset) and push (raw frames) are zmesh-ctl only */
+
+/* built in and switched on: same test as roompon_enabled in zmeshd.init */
+function roompon_enabled() {
+	if (!access(RP_MARK))
+		return false;
+	const c = cursor();
+	c.load('zmesh');
+	return c.get('zmesh', 'roompon') == 'roompon' &&
+	       !((c.get('zmesh', 'roompon', 'enabled') || '0') in [ '0', 'off', 'false', 'no', 'disabled' ]);
+}
+
+function roompon_ctl(params) {
+	const r = call_ctl([ 'mod-call', 'zte_oem', sprintf('%J', params) ]);
+	if (!r.ok)
+		return { status: 9, error: r.error, daemon_online: r.daemon_online };
+	const res = r.result || {};
+	/* big answers come as a file of the module (mode 0600, under RP_DIR) */
+	if (type(res.file) == 'string') {
+		const f = res.file;
+		if (substr(f, 0, length(RP_DIR)) != RP_DIR || index(f, '..') >= 0)
+			return { status: 9, error: 'bad answer file' };
+		const raw = readfile(f);
+		unlink(f);
+		let d = null;
+		try { d = json(raw || 'null'); } catch (e) { d = null; }
+		return { status: (res.status != null) ? res.status : 9, data: d };
+	}
+	return res;
+}
+
+function roompon_args(op, args) {
+	const p = { op: op };
+	if (type(args) == 'object')
+		for (let k, v in args)
+			if (k != 'op')
+				p[k] = v;
+	return p;
 }
 
 function sync_local_wifi(force) {
@@ -380,7 +440,15 @@ function sync_local_wifi(force) {
 
 function ensure_zmeshd(want_en, wait_ready, sync_ssid) {
 	if (!want_en) {
-		system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
+		/*
+		 * With RoomPON on zmeshd stays enabled, and its init runs it for
+		 * RoomPON alone (--mgmt-only), or not at all while this unit is
+		 * no FTTR master.
+		 */
+		if (roompon_enabled())
+			system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd restart >/dev/null 2>&1');
+		else
+			system('/etc/init.d/zmeshd disable >/dev/null 2>&1; /etc/init.d/zmeshd stop >/dev/null 2>&1');
 		return false;
 	}
 	let need_restart = true;
@@ -1895,6 +1963,9 @@ function build_topology_nodes(uci, g, live_status, raw_nodes, acl_mode, acl_list
 				matched.distance_m = o.distance_m;
 				matched.optical_health = health;
 				matched.fttr_unis = raw_unis;
+				/* The fibre is cut and the node says that it is on the mesh */
+				if (matched.backhaul_type == '80211s' && !is_on)
+					return;
 				matched.backhaul_type = 'fttr';
 				matched.backhaul_port = 'FTTR0';
 				matched.rx_ifname = 'fttr0';
@@ -2580,8 +2651,8 @@ const methods = {
 				roam_hysteresis: +(g.roam_hysteresis || 8),
 				roam_auto_steer: (g.roam_auto_steer != '0'),
 				roam_force: g.roam_force == '1',
-				backhaul_mode: g.backhaul_mode || 'auto',
-				backhaul_band: g.backhaul_band || '5g',
+				backhaul_mode: g.backhaul_policy || 'wired',
+				backhaul_available: !!access(BACKHAUL_BIN),
 				backhaul_channel: g.backhaul_channel || '36',
 				mesh_id: g.mesh_id || 'ZMesh-11S-BACKHAUL',
 				mesh_key: g.mesh_key || '',
@@ -3182,6 +3253,10 @@ const methods = {
 			if (!(bh_ch in VALID_5G_CHANNELS))
 				return { ok: false, error: '无线回程信道需选择合法的 5G 信道 (36..64 / 100..144 / 149..165)' };
 
+			const bh_policy = (p.backhaul_mode in [ 'auto', 'wireless' ]) ? p.backhaul_mode : 'wired';
+			if (bh_policy != 'wired' && +bh_ch >= 52 && +bh_ch <= 144)
+				return { ok: false, error: '无线回程不能使用 DFS 雷达信道，请选择 36..48 或 149..165' };
+
 			const mkey = '' + (p.mesh_key ?? '');
 			if (length(mkey) > 0 && (length(mkey) < 8 || length(mkey) > 63))
 				return { ok: false, error: '802.11s 回程 SAE 密钥长度需为 8..63 个字符（留空则保持原密钥）' };
@@ -3258,6 +3333,9 @@ const methods = {
 
 			const cdir = getenv('ZMESH_UCI_CONFDIR');
 			const uci = cdir ? cursor(cdir) : cursor();
+			if (bh_policy != 'wired' && !access(BACKHAUL_BIN) &&
+			    bh_policy != uci.get('zmesh', 'global', 'backhaul_policy'))
+				return { ok: false, error: '无线回程需要先安装软件包 zmesh-backhaul' };
 			uci.load('zmesh');
 			if (!uci.get('zmesh', 'global'))
 				uci.set('zmesh', 'global', 'zmesh');
@@ -3312,11 +3390,15 @@ const methods = {
 			uci.set('zmesh', 'global', 'roam_auto_steer', rauto_val ? '1' : '0');
 			uci.set('zmesh', 'global', 'roam_force', p.roam_force ? '1' : '0');
 			uci.set('zmesh', 'global', 'beacon_interval', '' + int(bint));
-			uci.set('zmesh', 'global', 'backhaul_mode', (p.backhaul_mode in [ 'auto', 'wired', 'wireless' ]) ? p.backhaul_mode : 'auto');
+			uci.set('zmesh', 'global', 'backhaul_policy', bh_policy);
+			uci.delete('zmesh', 'global', 'backhaul_mode');
+			uci.delete('zmesh', 'global', 'backhaul_band');
 			uci.set('zmesh', 'global', 'backhaul_channel', bh_ch);
 			uci.set('zmesh', 'global', 'mesh_id', mid);
 			if (length(mkey) >= 8)
 				uci.set('zmesh', 'global', 'mesh_key', mkey);
+			else if (length(uci.get('zmesh', 'global', 'mesh_key') || '') < 8)
+				uci.set('zmesh', 'global', 'mesh_key', substr(gen_random_hex16(), 0, 24));
 			uci.set('zmesh', 'global', 'mesh_rssi_threshold', '' + int(mrssi));
 			if (fro_set) {
 				uci.set('zmesh', 'global', 'fast_roam_offload', fro_val ? '1' : '0');
@@ -3431,6 +3513,12 @@ const methods = {
 					const r = zmesh_call_ready([ 'node-action', target, 'unbind' ]);
 					if (!r.ok)
 						return { ok: false, error: r.error || '远端节点解绑失败' };
+					const sec = safe_node_sec(target);
+					if (uci.get('zmesh', sec) &&
+					    normalize_proto(uci.get('zmesh', sec, 'proto')) == 'owrt-ubus') {
+						uci.delete('zmesh', sec);
+						uci.commit('zmesh');
+					}
 					return { ok: true, result: r.result };
 				}
 				if (is_fttr_slave_local(uci) && access('/usr/sbin/zmesh-agent')) {
@@ -3498,15 +3586,32 @@ const methods = {
 					const r = zmesh_call_ready(adopt_args);
 					if (!r.ok)
 						return { ok: false, error: r.error || '纳入零注入节点失败' };
-					if (mac) {
-						const sec = safe_node_sec(mac);
+					const eff_mac = mac || normalize_unicast_mac(r.result?.al_mac || '');
+					const eff_proto = raw_proto || lc(trim('' + (r.result?.proto_id || '')));
+					if (eff_mac) {
+						const sec = safe_node_sec(eff_mac);
 						uci.set('zmesh', sec, 'node');
-						uci.set('zmesh', sec, 'node_id', mac);
-						uci.set('zmesh', sec, 'al_mac', mac);
-						if (length(raw_proto) > 0)
-							uci.set('zmesh', sec, 'proto', raw_proto);
+						uci.set('zmesh', sec, 'node_id', eff_mac);
+						uci.set('zmesh', sec, 'al_mac', eff_mac);
+						uci.set('zmesh', sec, 'ip', host);
+						if (port > 0)
+							uci.set('zmesh', sec, 'port', '' + int(port));
+						else
+							uci.delete('zmesh', sec, 'port');
+						if (length(prof) > 0)
+							uci.set('zmesh', sec, 'profile', prof);
+						if (length(eff_proto) > 0)
+							uci.set('zmesh', sec, 'proto', eff_proto);
+						if (length(user) > 0)
+							uci.set('zmesh', sec, 'ubus_user', user);
+						else
+							uci.delete('zmesh', sec, 'ubus_user');
+						if (length(pwd) > 0)
+							uci.set('zmesh', sec, 'ubus_pass', pwd);
+						else
+							uci.delete('zmesh', sec, 'ubus_pass');
 						if (length(p.vendor || '') > 0)
-						uci.set('zmesh', sec, 'vendor', clean_text(p.vendor, 32));
+							uci.set('zmesh', sec, 'vendor', clean_text(p.vendor, 32));
 						if (length(p.model || '') > 0)
 							uci.set('zmesh', sec, 'model', clean_text(p.model, 48));
 						uci.commit('zmesh');
@@ -4061,6 +4166,50 @@ const methods = {
 				progress: 2,
 				message: '已开始向 TP-Link 节点推送固件'
 			};
+		}
+	},
+
+	roompon_query: {
+		args: { op: 'status', args: {} },
+		call: function(req) {
+			const op = req.args?.op;
+			if (!RP_READ_OPS[op])
+				return { status: 3, error: 'unknown op' };
+			return roompon_ctl(roompon_args(op, req.args?.args));
+		}
+	},
+
+	roompon_call: {
+		args: { op: '', args: {} },
+		call: function(req) {
+			const op = req.args?.op;
+			if (!RP_CALL_OPS[op])
+				return { status: 3, error: 'unknown op' };
+			return roompon_ctl(roompon_args(op, req.args?.args));
+		}
+	},
+
+	roompon_result: {
+		args: { ticket: 0 },
+		call: function(req) {
+			const t = +req.args?.ticket;
+			if (!(t > 0))
+				return { status: 2, error: 'ticket missing' };
+			return roompon_ctl({ op: 'result', ticket: t });
+		}
+	},
+
+	/*
+	 * After the page applied its settings: with Mesh off zmeshd may be
+	 * disabled and have no reload trigger, so switching RoomPON on has to
+	 * start it. A running zmeshd is reloaded by its own trigger.
+	 */
+	roompon_apply: {
+		call: function() {
+			const on = roompon_enabled();
+			if (on && !access(SOCK_PATH))
+				system('/etc/init.d/zmeshd enable >/dev/null 2>&1; /etc/init.d/zmeshd reload >/dev/null 2>&1');
+			return { ok: true, enabled: on };
 		}
 	},
 

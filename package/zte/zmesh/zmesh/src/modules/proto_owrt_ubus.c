@@ -99,6 +99,7 @@ struct owrt_peer {
 	bool               used_default_pass;
 	bool               auto_synced;
 	bool               is_real_host;
+	bool               is_qca_wifi;
 	bool               ap_checked;
 	bool               pending_ap_mode;
 	bool               ap_applying;
@@ -774,8 +775,11 @@ static bool owrt_entry_matches_band(const struct owrt_peer *p,
 				    uint8_t band,
 				    const struct zmesh_nr_entry_ir *e)
 {
-	const char *want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ?
-				p->nr_vap_ssid[band] : (host ? host->ssid : "");
+	const char *band_ssid = "";
+	const char *want_ssid;
+
+	zmesh_host_band_cred(host, band, &band_ssid, NULL, NULL);
+	want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ? p->nr_vap_ssid[band] : band_ssid;
 	if (!e || !e->nr_hex26[0] || !e->ssid[0])
 		return false;
 	if (band < 2U && !zmesh_mac_is_zero(p->nr_vap_bssid[band]) &&
@@ -1084,13 +1088,16 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				eff_pass = host->passphrase_5g;
 			if (host->akm_mask_5g != 0U)
 				eff_akm = host->akm_mask_5g;
+			/* An open 5G never gets the 2.4G passphrase */
+			if ((eff_akm & ZMESH_AKM_OPEN) != 0U)
+				eff_pass = "";
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		zmesh_json_escape(essid, sizeof(essid), eff_ssid);
 		zmesh_json_escape(ekey, sizeof(ekey), eff_pass);
 		if (p->ft_state_known) {
-			bool can_ft = p->ft_enabled && strcmp(enc, "none") != 0 &&
+			bool can_ft = !p->is_qca_wifi && p->ft_enabled && strcmp(enc, "none") != 0 &&
 				      strlen(eff_pass) >= 8U;
 			bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
 			uint16_t mdid = p->ft_mdid ? p->ft_mdid : 0x5A4DU;
@@ -1127,10 +1134,17 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_DEL_FT_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_DEL_FT_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *enc = akm_to_uci_encryption(host->akm_mask, host->passphrase);
-		bool keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
-				    strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
+		const char *b_key;
+		uint8_t b_akm;
+		const char *enc;
+		bool keep_psk_gen;
 		char esec[64];
+
+		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U,
+				     NULL, &b_key, &b_akm);
+		enc = akm_to_uci_encryption(b_akm, b_key);
+		keep_psk_gen = !p->is_qca_wifi && p->ft_enabled && strcmp(enc, "none") != 0 &&
+			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0;
 		zmesh_json_escape(esec, sizeof(esec), sec);
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
@@ -1394,8 +1408,35 @@ static struct zmesh_radio_ir *ensure_band_radio(struct zmesh_node_ir *nd, uint8_
 	return &nd->radios[i];
 }
 
-static uint8_t infer_band_hint(const char *band_s, int ch, const char *dev, const char *ifn)
+static int infer_band_from_hwmode(const char *hwmode)
 {
+	size_t len;
+
+	if (!hwmode || !hwmode[0])
+		return -1;
+	if (contains_icase(hwmode, "6g"))
+		return 2;
+	if (strcasecmp(hwmode, "11a") == 0 || strcasecmp(hwmode, "11ac") == 0 ||
+	    strcasecmp(hwmode, "11an") == 0 || strcasecmp(hwmode, "11anac") == 0)
+		return 1;
+	if (strcasecmp(hwmode, "11bgn") == 0)
+		return 0;
+	len = strlen(hwmode);
+	if (len >= 3U && strncasecmp(hwmode, "11", 2U) == 0) {
+		char last = (char)tolower((unsigned char)hwmode[len - 1U]);
+		if (last == 'a')
+			return 1;
+		if (last == 'g' || last == 'b')
+			return 0;
+	}
+	return -1;
+}
+
+static uint8_t infer_band_hint(const char *band_s, int ch, const char *hwmode,
+			       const char *dev, const char *ifn)
+{
+	int hwb;
+
 	if (band_s && (strcasecmp(band_s, "2g") == 0 || strcasecmp(band_s, "2.4g") == 0))
 		return 0U;
 	if (band_s && strcasecmp(band_s, "6g") == 0)
@@ -1406,6 +1447,9 @@ static uint8_t infer_band_hint(const char *band_s, int ch, const char *dev, cons
 		return 0U;
 	if (ch > 14)
 		return 1U;
+	hwb = infer_band_from_hwmode(hwmode);
+	if (hwb >= 0)
+		return (uint8_t)hwb;
 	if (ifn && (strncmp(ifn, "rax", 3U) == 0 || strcmp(ifn, "ath1") == 0 ||
 		    strcmp(ifn, "wlan1") == 0 || strncmp(ifn, "phy1", 4U) == 0))
 		return 1U;
@@ -1490,10 +1534,12 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 
 	/* Pass 1: wifi-device sections -> radio band map */
 	nd->caps_mask |= ZMESH_CAP_11R_FT;
+	p->is_qca_wifi = false;
 	while (j_next_member(vb, ve, &cur, sec, sizeof(sec), &sb, &se)) {
-		char stype[24] = "", dev_type[24] = "", band_s[16] = "", ht[16] = "";
+		char stype[24] = "", dev_type[24] = "", band_s[16] = "", hwmode[16] = "", ht[16] = "";
 		int ch = 0;
 		uint8_t b;
+		bool dev_is_qca;
 		struct zmesh_radio_ir *r;
 
 		if (!j_get_str(sb, se, ".type", stype, sizeof(stype)) ||
@@ -1501,9 +1547,15 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			continue;
 		(void)j_get_str(sb, se, "type", dev_type, sizeof(dev_type));
 		(void)j_get_str(sb, se, "band", band_s, sizeof(band_s));
+		(void)j_get_str(sb, se, "hwmode", hwmode, sizeof(hwmode));
 		(void)j_get_str(sb, se, "htmode", ht, sizeof(ht));
 		(void)j_get_int(sb, se, "channel", &ch);
-		b = infer_band_hint(band_s, ch, sec, NULL);
+		dev_is_qca = contains_icase(dev_type, "qcawifi") ||
+			     (strcasecmp(dev_type, "mac80211") != 0 &&
+			      strncmp(sec, "wifi", 4U) == 0);
+		if (dev_is_qca)
+			p->is_qca_wifi = true;
+		b = infer_band_hint(band_s, ch, hwmode, sec, NULL);
 		if (dev_cnt < 8U) {
 			(void)snprintf(devs[dev_cnt].name, sizeof(devs[dev_cnt].name), "%.31s", sec);
 			devs[dev_cnt].band = b;
@@ -1519,12 +1571,14 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			    strcasecmp(dev_type, "rtwifi") == 0 ||
 			    strncasecmp(sec, "mt", 2U) == 0)
 				r->dialect = ZMESH_DIALECT_MTWIFI_LOGAN;
-			else if (strncmp(sec, "wifi", 4U) == 0)
+			else if (dev_is_qca)
 				r->dialect = ZMESH_DIALECT_QCAWIFI_CFG80211;
 			else
 				r->dialect = ZMESH_DIALECT_NL80211;
 		}
 	}
+	if (p->is_qca_wifi)
+		nd->caps_mask &= (uint16_t)~ZMESH_CAP_11R_FT;
 
 	/* Pass 2: wifi-iface mode='ap' sections */
 	cur = NULL;
@@ -1555,7 +1609,7 @@ static void parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				}
 			}
 			if (!found_b)
-				b = infer_band_hint(NULL, 0, dev, eff_ifn);
+				b = infer_band_hint(NULL, 0, NULL, dev, eff_ifn);
 
 			if (b == 0U && !p->uci_sec_2g[0]) {
 				(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%.31s", sec);
@@ -1586,7 +1640,7 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 
 	while (j_next_member(pb, pe, &cur, rname, sizeof(rname), &rb, &re)) {
 		const char *cb, *ce, *ib, *ie, *icur = NULL, *eb, *ee;
-		char band_s[16] = "", ht[16] = "";
+		char band_s[16] = "", hwmode[16] = "", ht[16] = "";
 		int ch = 0;
 		uint8_t b;
 		struct zmesh_radio_ir *r;
@@ -1594,11 +1648,12 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 		bool dis = false;
 		if (j_find_field(rb, re, "config", &cb, &ce)) {
 			(void)j_get_str(cb, ce, "band", band_s, sizeof(band_s));
+			(void)j_get_str(cb, ce, "hwmode", hwmode, sizeof(hwmode));
 			(void)j_get_str(cb, ce, "htmode", ht, sizeof(ht));
 			(void)j_get_int(cb, ce, "channel", &ch);
 		}
 		(void)j_get_bool(rb, re, "disabled", &dis);
-		b = infer_band_hint(band_s, ch, rname, NULL);
+		b = infer_band_hint(band_s, ch, hwmode, rname, NULL);
 		r = ensure_band_radio(nd, b);
 		if (r) {
 			r->disabled = dis;
@@ -1726,16 +1781,46 @@ static void parse_iwinfo_assoc(const struct zmesh_mod_host_api *host,
 			cli.signal_dbm = (int8_t)(sig < -100 ? -100 : sig);
 		if (j_get_int(eb, ee, "connected_time", &conn_s) && conn_s > 0)
 			cli.online_sec = (uint32_t)conn_s;
-		if (j_find_field(eb, ee, "tx", &tb, &te) &&
-		    j_get_int(tb, te, "rate", &rate_kbps) && rate_kbps > 0) {
-			uint32_t m = ((uint32_t)rate_kbps + 500U) / 1000U;
-			cli.tx_mbps = (uint16_t)(m > 65535U ? 65535U : m);
+		if (j_find_field(eb, ee, "tx", &tb, &te)) {
+			bool is_eht = false, is_he = false, is_vht = false, is_ht = false;
+			if (j_get_int(tb, te, "rate", &rate_kbps) && rate_kbps > 0) {
+				uint32_t m = ((uint32_t)rate_kbps + 500U) / 1000U;
+				cli.tx_mbps = (uint16_t)(m > 65535U ? 65535U : m);
+			}
+			(void)j_get_bool(tb, te, "eht", &is_eht);
+			(void)j_get_bool(tb, te, "he", &is_he);
+			(void)j_get_bool(tb, te, "vht", &is_vht);
+			(void)j_get_bool(tb, te, "ht", &is_ht);
+			if (is_eht)
+				(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11be");
+			else if (is_he)
+				(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11ax");
+			else if (is_vht)
+				(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11ac");
+			else if (is_ht)
+				(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11n");
 		}
 		rate_kbps = 0;
-		if (j_find_field(eb, ee, "rx", &tb, &te) &&
-		    j_get_int(tb, te, "rate", &rate_kbps) && rate_kbps > 0) {
-			uint32_t m = ((uint32_t)rate_kbps + 500U) / 1000U;
-			cli.rx_mbps = (uint16_t)(m > 65535U ? 65535U : m);
+		if (j_find_field(eb, ee, "rx", &tb, &te)) {
+			if (j_get_int(tb, te, "rate", &rate_kbps) && rate_kbps > 0) {
+				uint32_t m = ((uint32_t)rate_kbps + 500U) / 1000U;
+				cli.rx_mbps = (uint16_t)(m > 65535U ? 65535U : m);
+			}
+			if (!cli.phy_mode[0]) {
+				bool is_eht = false, is_he = false, is_vht = false, is_ht = false;
+				(void)j_get_bool(tb, te, "eht", &is_eht);
+				(void)j_get_bool(tb, te, "he", &is_he);
+				(void)j_get_bool(tb, te, "vht", &is_vht);
+				(void)j_get_bool(tb, te, "ht", &is_ht);
+				if (is_eht)
+					(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11be");
+				else if (is_he)
+					(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11ax");
+				else if (is_vht)
+					(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11ac");
+				else if (is_ht)
+					(void)snprintf(cli.phy_mode, sizeof(cli.phy_mode), "11n");
+			}
 		}
 		if (host->report_client)
 			host->report_client(host->host_ctx, nd->al_mac, &cli);
@@ -1898,7 +1983,7 @@ static void parse_uci_ap_dhcp(struct owrt_peer *p, const struct zmesh_node_ir *n
 {
 	const char *vb = pb, *ve = pe;
 	char ign[8] = "", v4[16] = "", v6[16] = "", ra[16] = "";
-	bool on_lan_bridge;
+	bool on_lan_bridge, ipv4_dhcp_off;
 
 	if (j_find_field(pb, pe, "values", &vb, &ve)) {
 		(void)j_get_str(vb, ve, "ignore", ign, sizeof(ign));
@@ -1906,13 +1991,19 @@ static void parse_uci_ap_dhcp(struct owrt_peer *p, const struct zmesh_node_ir *n
 		(void)j_get_str(vb, ve, "dhcpv6", v6, sizeof(v6));
 		(void)j_get_str(vb, ve, "ra", ra, sizeof(ra));
 	}
-	p->ap_need_dhcp_off = (strcmp(ign, "1") != 0 ||
-			       strcmp(v4, "server") == 0 ||
+	ipv4_dhcp_off = (strcmp(ign, "1") == 0 && strcmp(v4, "server") != 0);
+	p->ap_need_dhcp_off = (!ipv4_dhcp_off ||
 			       strcmp(v6, "server") == 0 ||
 			       strcmp(ra, "server") == 0);
 	p->ap_checked = true;
 
-	/* Safety: only auto-convert when connected on br-lan (fe80 link-local or matching LAN IP) */
+	/* Safety: only auto-convert when connected on br-lan (fe80 link-local or matching LAN IP).
+	 * Preserve already-configured static-IP APs (IPv4 DHCP off & reachable on LAN IPv4) so we
+	 * can still disable stray dhcpv6/ra without dropping their management IP and breaking
+	 * 2PC uci.confirm when no DHCP reservation exists. */
+	if (ipv4_dhcp_off && p->addr_tier < 2U &&
+	    p->ap_lan_ip[0] && strcmp(p->ap_lan_ip, nd->mgmt_ip) == 0)
+		p->ap_need_lan_dhcp = false;
 	on_lan_bridge = (p->addr_tier >= 2U) ||
 			(p->ap_lan_ip[0] && strcmp(p->ap_lan_ip, nd->mgmt_ip) == 0);
 	if (on_lan_bridge && (p->ap_need_lan_dhcp || p->ap_need_dhcp_off))
@@ -2041,7 +2132,7 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 		return OWRT_STEP_WIFI_STATUS;
 
 	if (p->pending_sync && (p->uci_sec_2g[0] || p->uci_sec_5g[0])) {
-		bool need_del_ft = p->ft_state_known && !p->ft_enabled;
+		bool need_del_ft = p->ft_state_known && (!p->ft_enabled || p->is_qca_wifi);
 		if (finished != OWRT_STEP_UCI_SET_2G &&
 		    finished != OWRT_STEP_UCI_DEL_FT_2G &&
 		    finished != OWRT_STEP_UCI_SET_5G &&
@@ -2470,7 +2561,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool need_sync = false;
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					need_sync = true;
 					break;
 				}
@@ -2528,7 +2622,10 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool all_match = (host->ssid[0] != '\0' && nd->radio_count > 0U);
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					all_match = false;
 					break;
 				}
